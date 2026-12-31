@@ -1,0 +1,96 @@
+# Rebuilds an official release for macOS 13 and later. The official macOS
+# binaries carry the build machine's OS as their minimum version (26.0 for
+# 1.5.1), so older Macs refuse to start them. 13.0 is the oldest version the Go
+# toolchain in go.mod supports.
+name: Fork macOS build
+
+on:
+  push:
+    tags:
+      - 'v*-macos13.*'
+
+permissions:
+  contents: read
+
+env:
+  BD_DISABLE_METRICS: "1"
+  BD_DISABLE_EVENT_FLUSH: "1"
+  # Tag of the official release whose source this branch builds.
+  OFFICIAL_TAG: v1.5.1
+  OFFICIAL_COMMIT: cdca88866aa12d50bbee4dd5fdef70593828c735
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Only this workflow may differ from the official source
+        run: |
+          changed="$(git diff --name-only "$OFFICIAL_COMMIT" HEAD)"
+          if [ "$changed" != ".github/workflows/fork-macos-release.yml" ]; then
+            printf 'Unexpected changes from %s:\n%s\n' "$OFFICIAL_TAG" "$changed" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build and package
+        run: |
+          version="${OFFICIAL_TAG#v}"
+          for arch in arm64 amd64; do
+            export CGO_ENABLED=1 GOOS=darwin GOARCH="$arch"
+            if [ "$arch" = amd64 ]; then target=x86_64; else target=arm64; fi
+            export CC="clang -arch $target" CXX="clang++ -arch $target"
+            staging="beads_${version}_darwin_${arch}"
+            mkdir -p "$staging"
+            go build -trimpath -tags "gms_pure_go netgo" \
+              -ldflags "-s -w -X main.Version=${version} -X main.Build=${OFFICIAL_COMMIT:0:9} -X main.Commit=${OFFICIAL_COMMIT} -X main.Branch=${GITHUB_REF_NAME}" \
+              -o "$staging/bd" ./cmd/bd
+            ./scripts/verify-cgo.sh "$staging/bd"
+            minos="$(vtool -show-build "$staging/bd" | awk '$1 == "minos" { print $2; exit }')"
+            if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+              echo "Minimum macOS is $minos, expected $MACOSX_DEPLOYMENT_TARGET" >&2
+              exit 1
+            fi
+            codesign -s - -f "$staging/bd"
+            cp LICENSE README.md CHANGELOG.md "$staging/"
+            tar -czf "${staging}.tar.gz" -C "$staging" .
+            shasum -a 256 "${staging}.tar.gz" >> checksums.txt
+          done
+          ./beads_"${version}"_darwin_arm64/bd --version
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: macos-packages
+          path: |
+            beads_*_darwin_*.tar.gz
+            checksums.txt
+          if-no-files-found: error
+
+  publish:
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: macos-packages
+          path: release
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "bd ${OFFICIAL_TAG#v} for macOS 13 and later" \
+            --notes "Built from the unchanged official ${OFFICIAL_TAG} source (commit ${OFFICIAL_COMMIT}). The official macOS build only starts on macOS 26 or later; this one starts on 13.0 or later. For Linux and Windows, use the official release." \
+            release/beads_*_darwin_*.tar.gz release/checksums.txt
